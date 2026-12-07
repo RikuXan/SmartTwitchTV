@@ -7,14 +7,23 @@ import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor;
 
 public final class SignalsmithAudioProcessorChain implements AudioProcessorChain {
 
+    //Any other AudioTrack rate makes the Shield renegotiate HDMI, which silences all audio for ~1.5 s
+    static final int OUTPUT_SAMPLE_RATE_HZ = 48_000;
+
     private final SilenceSkippingAudioProcessor silenceSkippingAudioProcessor;
     private final SignalsmithAudioProcessor signalsmithAudioProcessor;
+    private final OutputSampleRateAudioProcessor outputSampleRateAudioProcessor;
     private final AudioProcessor[] audioProcessors;
 
     public SignalsmithAudioProcessorChain() {
         silenceSkippingAudioProcessor = new SilenceSkippingAudioProcessor();
         signalsmithAudioProcessor = new SignalsmithAudioProcessor();
-        audioProcessors = new AudioProcessor[] {silenceSkippingAudioProcessor, signalsmithAudioProcessor};
+        outputSampleRateAudioProcessor = new OutputSampleRateAudioProcessor(OUTPUT_SAMPLE_RATE_HZ);
+        audioProcessors = new AudioProcessor[] {
+            silenceSkippingAudioProcessor,
+            signalsmithAudioProcessor,
+            outputSampleRateAudioProcessor
+        };
     }
 
     @Override
@@ -25,6 +34,7 @@ public final class SignalsmithAudioProcessorChain implements AudioProcessorChain
     @Override
     public PlaybackParameters applyPlaybackParameters(PlaybackParameters playbackParameters) {
         signalsmithAudioProcessor.setSpeed(playbackParameters.speed);
+        outputSampleRateAudioProcessor.onPlaybackParametersChanged();
         return playbackParameters;
     }
 
