@@ -684,6 +684,23 @@ and produced a microstutter per speed step. The processor distinguishes a parame
 (preceded by `queueEndOfStream`) from a seek flush, keeps native state across the former, and stays
 active at 1.00×.
 
+## Audio output sample rate
+
+Every AudioTrack the app opens runs at 48 kHz. The Shield's audio HAL runs in a native sample rate
+mode that no setting exposes. For any other rate, the audio policy adds the direct flag and opens a
+separate HDMI output at that rate, and the HAL switches the HDMI link to it. The TV or receiver
+then re-locks, and all audio goes silent for about 1.5 s. ESL_SC2 and lethalfrag broadcast 44.1 kHz,
+so opening even their preview did this every time. In the system logcat the sequence is
+`SoftAAC2 ... 0->44100 Hz`, then `getOutputForDevices:is_native_sample_rate: added direct flag`,
+then `nvaudio_hw: Custom device config: Sample rate 44100`.
+
+`OutputSampleRateAudioProcessor` is the last processor in `SignalsmithAudioProcessorChain`. It
+converts anything else to 48 kHz with a 64-tap Kaiser-windowed sinc filter (passband 92% of the
+lower Nyquist; the unit tests require images below -60 dB) and is inactive for 48 kHz streams. Like the stretcher,
+it keeps its history across a parameter-change drain and resets only on a seek flush, so speed
+steps don't click. Media3's Sonic was not used for this: it interpolates linearly, which audibly
+dulls the top octave, and it restarts on every speed change.
+
 ## On-screen readout
 
 The player info line shows a quadruplet: `1.54 | 1.32+0.15 | 1.00x` — measured live-to-broadcast,
