@@ -231,7 +231,7 @@ function PlayHLS_PlayListUrlResult(result, checkResult, check_1, check_2, check_
         CheckId_x = check_5,
         response = JSON.parse(result);
 
-    if (isLive && response.status === 200) Presence_PlaylistLoaded(Channel_or_VOD_Id, response.responseText);
+    if (response.status === 200) Presence_PlaylistLoaded(isLive, Channel_or_VOD_Id, response.responseText);
 
     if (response.status !== 200) {
         //in case we fail using proxy restart the process without using proxy
@@ -334,7 +334,7 @@ function PlayHLS_GetPlayListSyncUrl(isLive, Channel_or_VOD_Id, useProxy, Token, 
 
         if (response) {
             if (response.status === 200) {
-                if (isLive) Presence_PlaylistLoaded(Channel_or_VOD_Id, response.responseText);
+                Presence_PlaylistLoaded(isLive, Channel_or_VOD_Id, response.responseText);
 
                 if (useProxy) {
                     Main_EventProxy(true);

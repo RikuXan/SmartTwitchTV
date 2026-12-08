@@ -28,6 +28,9 @@ var Presence_beaconAttribute = /([A-Z0-9-]+)="([^"]*)"/g;
 var Presence_beaconMaxAgeMs = 3600000;
 var Presence_beaconRetryMs = 300000;
 var Presence_beaconKeep = 40;
+var Presence_statsUrl = 'https://player.stats.live-video.net/';
+var Presence_vodMinAdvanceMs = 30000;
+var Presence_vodMaxAdvanceMs = 120000;
 var Presence_statusMessage =
     '{"operationName":"ChannelPage_SetSessionStatus","variables":{"input":{"sessionID":"%s","availability":"ONLINE",' +
     '"activity":{"userID":"%c","type":"WATCHING"}}},"extensions":{"persistedQuery":{"version":1,' +
@@ -87,6 +90,8 @@ var Presence_deviceId = null;
 var Presence_beacons = {};
 var Presence_beaconRefreshAt = {};
 var Presence_beaconPlays = {};
+var Presence_vodStreams = {};
+var Presence_vodPlay = null;
 var Presence_vodDueAt = 0;
 var Presence_vodKey = null;
 //The Java bridge types the callback key as long, so requests are correlated by this sequence instead
@@ -265,6 +270,7 @@ function Presence_Vod(now) {
 
     if (!vod || !vod.id) {
         Presence_vodKey = null;
+        Presence_vodPlay = null;
         return;
     }
 
@@ -291,6 +297,76 @@ function Presence_Vod(now) {
             .replace('%u', AddUser_UsernameArray[0].id)
             .replace('%p', position)
             .replace('%v', vod.id)
+    );
+
+    Presence_VodWatch(vod);
+}
+
+function Presence_VodWatch(vod) {
+    var play = Presence_vodPlay;
+
+    if (!play || play.vodId !== vod.id.toString()) {
+        play = Presence_vodPlay = {vodId: vod.id.toString(), session: Presence_SessionId(32), minutes: 0, positionMs: vod.positionMs};
+
+        OSInterface_PresenceLog('vod play vod=' + play.vodId + ' session=' + play.session);
+        Presence_SendVodStats(vod, play, 'video-play');
+        return;
+    }
+
+    var advancedMs = vod.positionMs - play.positionMs;
+
+    play.positionMs = vod.positionMs;
+
+    if (advancedMs < Presence_vodMinAdvanceMs || advancedMs > Presence_vodMaxAdvanceMs) return;
+
+    play.minutes++;
+    Presence_SendVodStats(vod, play, 'minute-watched');
+}
+
+function Presence_SendVodStats(vod, play, event) {
+    var now = new Date(),
+        stream = Presence_vodStreams[play.vodId],
+        data = stream ? stream.data : {},
+        seconds = vod.positionMs / 1000;
+
+    var properties = {
+        backend: 'mediaplayer',
+        channel_id: '',
+        client_app: 'twilight',
+        client_time: now.toISOString(),
+        cluster: data.CLUSTER ? data.CLUSTER : '',
+        content_mode: 'vod',
+        device_id: Presence_DeviceId(),
+        domain: 'twitch.tv',
+        hidden: false,
+        host: 'www.twitch.tv',
+        live: false,
+        location: 'vod',
+        manifest_cluster: data['MANIFEST-CLUSTER'] ? data['MANIFEST-CLUSTER'] : '',
+        minutes_logged: play.minutes,
+        muted: false,
+        origin_dc: data.ORIGIN ? data.ORIGIN : '',
+        platform: 'web',
+        play_session_id: play.session,
+        player: 'site',
+        player_position: seconds,
+        protocol: 'HLS',
+        serving_id: data['SERVING-ID'] ? data['SERVING-ID'] : '',
+        stream_type: 'vod',
+        time: now.getTime() / 1000,
+        url: 'https://www.twitch.tv/videos/' + play.vodId,
+        user_agent: navigator.userAgent,
+        user_id: AddUser_UsernameArray[0].id.toString(),
+        vod_cdn_origin: data.ORIGIN ? data.ORIGIN : '',
+        vod_timestamp: seconds
+    };
+
+    Presence_Post(
+        play.vodId,
+        event === 'video-play' ? 'vodplay' : 'vodwatch',
+        'data=' + Presence_Base64({event: event, properties: properties}),
+        Presence_statsUrl,
+        Presence_spadeHeaders
     );
 }
 
@@ -359,8 +435,8 @@ function Presence_Watch(channelId) {
     Presence_Beacon(channelId);
 }
 
-function Presence_PlaylistLoaded(login, playlist) {
-    if (typeof login !== 'string' || !login || typeof playlist !== 'string') return;
+function Presence_PlaylistLoaded(isLive, id, playlist) {
+    if (!id || typeof playlist !== 'string') return;
 
     var data = {},
         url = null,
@@ -373,28 +449,39 @@ function Presence_PlaylistLoaded(login, playlist) {
     Presence_beaconSessionData.lastIndex = 0;
     while ((match = Presence_beaconSessionData.exec(playlist))) data[match[1]] = match[2];
 
+    if (!isLive) {
+        Presence_vodStreams[id.toString()] = {data: data, at: new Date().getTime()};
+        Presence_KeepNewest(Presence_vodStreams);
+        return;
+    }
+
+    if (typeof id !== 'string') return;
+
     try {
         url = data.C ? atob(data.C) : null;
     } catch (e) {}
 
     if (!url || url.indexOf('https://') !== 0) return;
 
-    Presence_beacons[login.toLowerCase()] = {
+    Presence_beacons[id.toLowerCase()] = {
         url: url,
         broadcastId: data['BROADCAST-ID'] ? data['BROADCAST-ID'] : '',
         data: data,
         at: new Date().getTime()
     };
+    Presence_KeepNewest(Presence_beacons);
+}
 
-    var keys = Object.keys(Presence_beacons);
+function Presence_KeepNewest(map) {
+    var keys = Object.keys(map);
 
     if (keys.length <= Presence_beaconKeep) return;
 
     keys.sort(function (a, b) {
-        return Presence_beacons[a].at - Presence_beacons[b].at;
+        return map[a].at - map[b].at;
     });
 
-    for (var i = 0; i < keys.length - Presence_beaconKeep; i++) delete Presence_beacons[keys[i]];
+    for (var i = 0; i < keys.length - Presence_beaconKeep; i++) delete map[keys[i]];
 }
 
 function Presence_Beacon(channelId) {
@@ -812,7 +899,14 @@ function Presence_Result(responseObj, key, id) {
     var status = responseObj ? responseObj.status : 0;
     var failed = status < 200 || status > 299 || Main_A_includes_B(text, '"error');
 
-    if (failed || request.kind === 'claim' || request.kind === 'dropclaim' || request.kind === 'beaconplay' || Presence_logged < 8) {
+    if (
+        failed ||
+        request.kind === 'claim' ||
+        request.kind === 'dropclaim' ||
+        request.kind === 'beaconplay' ||
+        request.kind === 'vodplay' ||
+        Presence_logged < 8
+    ) {
         Presence_logged++;
         OSInterface_PresenceLog(
             request.kind +
