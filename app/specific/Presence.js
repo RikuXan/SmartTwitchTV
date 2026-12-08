@@ -19,10 +19,18 @@
 //Twitch grants channel points and counts watch time from this presence mutation, not from
 //playback itself, so without it a session earns nothing however long it plays
 var Presence_url = 'https://gql.twitch.tv/gql';
-//Points and watch time are credited from this event, the playback telemetry beacon in the playlist
-//carries no account identity and credits nothing
 var Presence_spadeUrl = 'https://spade.twitch.tv/track';
 var Presence_spadeHeaders = [['Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8']];
+var Presence_deviceIdKey = 'presence_device_id';
+var Presence_beaconSessionData = /#EXT-X-SESSION-DATA:DATA-ID="([^"]+)",VALUE="([^"]*)"/g;
+var Presence_beaconTwitchInfo = /#EXT-X-TWITCH-INFO:([^\r\n]*)/;
+var Presence_beaconAttribute = /([A-Z0-9-]+)="([^"]*)"/g;
+var Presence_beaconMaxAgeMs = 3600000;
+var Presence_beaconRetryMs = 300000;
+var Presence_beaconKeep = 40;
+var Presence_statsUrl = 'https://player.stats.live-video.net/';
+var Presence_vodMinAdvanceMs = 30000;
+var Presence_vodMaxAdvanceMs = 120000;
 var Presence_statusMessage =
     '{"operationName":"ChannelPage_SetSessionStatus","variables":{"input":{"sessionID":"%s","availability":"ONLINE",' +
     '"activity":{"userID":"%c","type":"WATCHING"}}},"extensions":{"persistedQuery":{"version":1,' +
@@ -79,6 +87,11 @@ var Presence_playSessions = {};
 var Presence_minutes = {};
 var Presence_watchDueAt = {};
 var Presence_deviceId = null;
+var Presence_beacons = {};
+var Presence_beaconRefreshAt = {};
+var Presence_beaconPlays = {};
+var Presence_vodStreams = {};
+var Presence_vodPlay = null;
 var Presence_vodDueAt = 0;
 var Presence_vodKey = null;
 //The Java bridge types the callback key as long, so requests are correlated by this sequence instead
@@ -104,9 +117,20 @@ function Presence_SessionId(length) {
 }
 
 function Presence_DeviceId() {
-    if (!Presence_deviceId) Presence_deviceId = Presence_SessionId(32);
+    if (Presence_deviceId) return Presence_deviceId;
+
+    Presence_deviceId = Main_getItemString(Presence_deviceIdKey, null);
+
+    if (!Presence_deviceId) {
+        Presence_deviceId = Presence_SessionId(32);
+        Main_setItem(Presence_deviceIdKey, Presence_deviceId);
+    }
 
     return Presence_deviceId;
+}
+
+function Presence_Headers() {
+    return Main_OAuth_User_Headers.concat([['Device-ID', Presence_DeviceId()]]);
 }
 
 function Presence_AddChannel(list, data) {
@@ -174,6 +198,7 @@ function Presence_Tick() {
             delete Presence_watchDueAt[known[i]];
             delete Presence_playSessions[known[i]];
             delete Presence_minutes[known[i]];
+            delete Presence_beaconPlays[known[i]];
             OSInterface_PresenceLog('stopped watching channel_id=' + known[i]);
         }
     }
@@ -245,6 +270,7 @@ function Presence_Vod(now) {
 
     if (!vod || !vod.id) {
         Presence_vodKey = null;
+        Presence_vodPlay = null;
         return;
     }
 
@@ -272,6 +298,76 @@ function Presence_Vod(now) {
             .replace('%p', position)
             .replace('%v', vod.id)
     );
+
+    Presence_VodWatch(vod);
+}
+
+function Presence_VodWatch(vod) {
+    var play = Presence_vodPlay;
+
+    if (!play || play.vodId !== vod.id.toString()) {
+        play = Presence_vodPlay = {vodId: vod.id.toString(), session: Presence_SessionId(32), minutes: 0, positionMs: vod.positionMs};
+
+        OSInterface_PresenceLog('vod play vod=' + play.vodId + ' session=' + play.session);
+        Presence_SendVodStats(vod, play, 'video-play');
+        return;
+    }
+
+    var advancedMs = vod.positionMs - play.positionMs;
+
+    play.positionMs = vod.positionMs;
+
+    if (advancedMs < Presence_vodMinAdvanceMs || advancedMs > Presence_vodMaxAdvanceMs) return;
+
+    play.minutes++;
+    Presence_SendVodStats(vod, play, 'minute-watched');
+}
+
+function Presence_SendVodStats(vod, play, event) {
+    var now = new Date(),
+        stream = Presence_vodStreams[play.vodId],
+        data = stream ? stream.data : {},
+        seconds = vod.positionMs / 1000;
+
+    var properties = {
+        backend: 'mediaplayer',
+        channel_id: '',
+        client_app: 'twilight',
+        client_time: now.toISOString(),
+        cluster: data.CLUSTER ? data.CLUSTER : '',
+        content_mode: 'vod',
+        device_id: Presence_DeviceId(),
+        domain: 'twitch.tv',
+        hidden: false,
+        host: 'www.twitch.tv',
+        live: false,
+        location: 'vod',
+        manifest_cluster: data['MANIFEST-CLUSTER'] ? data['MANIFEST-CLUSTER'] : '',
+        minutes_logged: play.minutes,
+        muted: false,
+        origin_dc: data.ORIGIN ? data.ORIGIN : '',
+        platform: 'web',
+        play_session_id: play.session,
+        player: 'site',
+        player_position: seconds,
+        protocol: 'HLS',
+        serving_id: data['SERVING-ID'] ? data['SERVING-ID'] : '',
+        stream_type: 'vod',
+        time: now.getTime() / 1000,
+        url: 'https://www.twitch.tv/videos/' + play.vodId,
+        user_agent: navigator.userAgent,
+        user_id: AddUser_UsernameArray[0].id.toString(),
+        vod_cdn_origin: data.ORIGIN ? data.ORIGIN : '',
+        vod_timestamp: seconds
+    };
+
+    Presence_Post(
+        play.vodId,
+        event === 'video-play' ? 'vodplay' : 'vodwatch',
+        'data=' + Presence_Base64({event: event, properties: properties}),
+        Presence_statsUrl,
+        Presence_spadeHeaders
+    );
 }
 
 function Presence_Post(channelId, kind, postMessage, url, headers) {
@@ -280,7 +376,7 @@ function Presence_Post(channelId, kind, postMessage, url, headers) {
 
     FullxmlHttpGet(
         url ? url : Presence_url,
-        headers ? headers : Main_OAuth_User_Headers,
+        headers ? headers : Presence_Headers(),
         Presence_Result,
         Presence_Error,
         0,
@@ -334,6 +430,158 @@ function Presence_Watch(channelId) {
         'data=' + encodeURIComponent(btoa(JSON.stringify(events))),
         Presence_spadeUrl,
         Presence_spadeHeaders
+    );
+
+    Presence_Beacon(channelId);
+}
+
+function Presence_PlaylistLoaded(isLive, id, playlist) {
+    if (!id || typeof playlist !== 'string') return;
+
+    var data = {},
+        url = null,
+        info = Presence_beaconTwitchInfo.exec(playlist),
+        match;
+
+    Presence_beaconAttribute.lastIndex = 0;
+    while (info && (match = Presence_beaconAttribute.exec(info[1]))) data[match[1]] = match[2];
+
+    Presence_beaconSessionData.lastIndex = 0;
+    while ((match = Presence_beaconSessionData.exec(playlist))) data[match[1]] = match[2];
+
+    if (!isLive) {
+        Presence_vodStreams[id.toString()] = {data: data, at: new Date().getTime()};
+        Presence_KeepNewest(Presence_vodStreams);
+        return;
+    }
+
+    if (typeof id !== 'string') return;
+
+    try {
+        url = data.C ? atob(data.C) : null;
+    } catch (e) {}
+
+    if (!url || url.indexOf('https://') !== 0) return;
+
+    Presence_beacons[id.toLowerCase()] = {
+        url: url,
+        broadcastId: data['BROADCAST-ID'] ? data['BROADCAST-ID'] : '',
+        data: data,
+        at: new Date().getTime()
+    };
+    Presence_KeepNewest(Presence_beacons);
+}
+
+function Presence_KeepNewest(map) {
+    var keys = Object.keys(map);
+
+    if (keys.length <= Presence_beaconKeep) return;
+
+    keys.sort(function (a, b) {
+        return map[a].at - map[b].at;
+    });
+
+    for (var i = 0; i < keys.length - Presence_beaconKeep; i++) delete map[keys[i]];
+}
+
+function Presence_Beacon(channelId) {
+    var login = Presence_logins[channelId].toLowerCase(),
+        beacon = Presence_beacons[login],
+        broadcast = Presence_broadcasts[channelId],
+        play = Presence_beaconPlays[channelId],
+        now = new Date().getTime();
+
+    var stale = !beacon || now - beacon.at > Presence_beaconMaxAgeMs || (broadcast && beacon.broadcastId && beacon.broadcastId !== broadcast);
+
+    if (stale && !(now < Presence_beaconRefreshAt[login])) {
+        Presence_beaconRefreshAt[login] = now + Presence_beaconRetryMs;
+        OSInterface_PresenceLog(
+            'beacon refresh channel_id=' + channelId + ' had=' + (beacon ? beacon.broadcastId : 'none') + ' broadcast=' + broadcast
+        );
+        PlayHLS_GetToken(true, login, 0, null, 'noop_fun', false);
+    }
+
+    if (!beacon) return;
+
+    if (!play || play.broadcastId !== beacon.broadcastId) {
+        play = Presence_beaconPlays[channelId] = {session: Presence_SessionId(32), broadcastId: beacon.broadcastId, minutes: 0};
+
+        OSInterface_PresenceLog(
+            'beacon play channel_id=' +
+                channelId +
+                ' broadcast=' +
+                beacon.broadcastId +
+                ' session=' +
+                play.session +
+                ' host=' +
+                beacon.url.split('/')[2]
+        );
+        Presence_SendBeacon(channelId, beacon, play, 'video-play');
+        return;
+    }
+
+    play.minutes++;
+    Presence_SendBeacon(channelId, beacon, play, 'minute-watched');
+}
+
+function Presence_SendBeacon(channelId, beacon, play, event) {
+    var now = new Date(),
+        login = Presence_logins[channelId],
+        data = beacon.data;
+
+    var properties = {
+        backend: 'mediaplayer',
+        broadcast_id: beacon.broadcastId ? beacon.broadcastId : Presence_broadcasts[channelId] ? Presence_broadcasts[channelId] : '',
+        channel: login,
+        channel_id: channelId,
+        client_app: 'twilight',
+        client_time: now.toISOString(),
+        cluster: data.CLUSTER ? data.CLUSTER : '',
+        content_mode: 'live',
+        device_id: Presence_DeviceId(),
+        domain: 'twitch.tv',
+        hidden: false,
+        host: 'www.twitch.tv',
+        live: true,
+        location: 'channel',
+        low_latency: true,
+        manifest_cluster: data['MANIFEST-CLUSTER'] ? data['MANIFEST-CLUSTER'] : '',
+        manifest_node: data['MANIFEST-NODE'] ? data['MANIFEST-NODE'] : '',
+        manifest_node_type: data['MANIFEST-NODE-TYPE'] ? data['MANIFEST-NODE-TYPE'] : '',
+        minutes_logged: play.minutes,
+        muted: false,
+        node: data.NODE ? data.NODE : '',
+        origin_dc: data.ORIGIN ? data.ORIGIN : '',
+        platform: 'web',
+        play_session_id: play.session,
+        player: 'site',
+        protocol: 'HLS',
+        serving_id: data['SERVING-ID'] ? data['SERVING-ID'] : '',
+        stream_type: 'live',
+        time: now.getTime() / 1000,
+        transcode_mode: data.TRANSCODEMODE ? data.TRANSCODEMODE : '',
+        transcoder_type: data.TRANSCODESTACK ? data.TRANSCODESTACK : '',
+        url: 'https://www.twitch.tv/' + login,
+        user_agent: navigator.userAgent,
+        user_id: AddUser_UsernameArray[0].id.toString(),
+        video_session_id: data['VIDEO-SESSION-ID'] ? data['VIDEO-SESSION-ID'] : ''
+    };
+
+    Presence_Post(
+        channelId,
+        event === 'video-play' ? 'beaconplay' : 'beacon',
+        'data=' + Presence_Base64({event: event, properties: properties}),
+        beacon.url,
+        Presence_spadeHeaders
+    );
+}
+
+//Keeps '+' and '/' out of the base64, the body goes out unencoded like the web player's
+function Presence_Base64(obj) {
+    return btoa(
+        JSON.stringify(obj).replace(/[^\x20-\x3d\x40-\x7d]/g, function (c) {
+            return '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4);
+        })
     );
 }
 
@@ -651,7 +899,14 @@ function Presence_Result(responseObj, key, id) {
     var status = responseObj ? responseObj.status : 0;
     var failed = status < 200 || status > 299 || Main_A_includes_B(text, '"error');
 
-    if (failed || request.kind === 'claim' || request.kind === 'dropclaim' || Presence_logged < 8) {
+    if (
+        failed ||
+        request.kind === 'claim' ||
+        request.kind === 'dropclaim' ||
+        request.kind === 'beaconplay' ||
+        request.kind === 'vodplay' ||
+        Presence_logged < 8
+    ) {
         Presence_logged++;
         OSInterface_PresenceLog(
             request.kind +
