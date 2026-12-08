@@ -397,7 +397,7 @@ A 60 s tick (`Presence_Tick`) drives everything, keyed by channel id so picture 
 multistream each report separately. Per tick it reconciles the watched set against
 `Presence_WatchedChannels()` and drops the per-channel state of anything no longer playing.
 
-Three endpoints are involved:
+Four endpoints are involved:
 
 - `gql.twitch.tv/gql` for `ChannelPage_SetSessionStatus` (presence), `ChannelPointsContext` and
   `ClaimCommunityPoints` (balance plus bonus chests, every 120 s), `DropChannelCampaignsProgress`
@@ -408,12 +408,15 @@ Three endpoints are involved:
 - The playlist beacon, `https://<x>.rufio.hls.live-video.net/v1/segment/<token>`, for one
   `video-play` per play session and then one `minute-watched` per minute. This is where the web
   player reports watch time; it sends no `minute-watched` to spade at all.
+- `https://player.stats.live-video.net/` for the same two events while a VOD plays. VOD playlists
+  have no beacon, and the web player sends VOD watch time there.
 
 ### Watch history
 
 The account's watch history is the GDPR export's `site_history/minute_watched.csv`, and Twitch
-Recap counts exactly that: the 2026 Recap's top four categories are the export's, in its order. That Recap held
-almost none of this app's autumn 2026 watching, while drops and points kept working. A browser capture on 2026-12-08 showed why: the web player sends `video-play`
+Recap counts exactly that: the 2026 Recap's top four categories are the export's, in its order.
+That Recap held almost none of this app's autumn 2026 watching, while drops and points kept
+working. A browser capture on 2026-12-08 showed why: the web player sends `video-play`
 (with `user_id`) and every `minute-watched` (without one) to the beacon, linked by
 `play_session_id` and `device_id`, and the same `device_id` rides as `Device-ID` on its logged-in
 GQL calls. The beacon URL itself is per stream, not per viewer: an anonymous and a logged-in
@@ -431,6 +434,13 @@ playlist for the same broadcast return the same one.
   `Presence_Base64` escapes `>`, `?`, `~` and non-ASCII so the base64 never contains `+` or `/`.
 - `Presence_DeviceId()` is stored in `localStorage` (`presence_device_id`), so one TV is one device
   across launches, and the same id goes into spade, the beacon and the `Device-ID` header.
+- VODs follow a capture of the web player on a past broadcast: `content_mode`, `stream_type` and
+  `location` are `vod`, `live` is false, `channel_id` is empty and the VOD is named only by
+  `url` (`https://www.twitch.tv/videos/<id>`), with the position in `vod_timestamp`. The VOD
+  playlist's `#EXT-X-TWITCH-INFO` supplies `SERVING-ID`, `CLUSTER` and `ORIGIN`, kept per VOD id.
+- A VOD session follows the VOD id, not the window, so moving it between the main player and
+  picture in picture keeps counting. A minute counts only when the position moved between 30 s
+  and 120 s since the last tick; pauses and seeks send nothing.
 
 Whether the account now gets the minutes can only be read from a fresh GDPR export, which lags the
 watching by about five weeks; nothing on the device or in GQL shows it.
