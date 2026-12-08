@@ -397,14 +397,43 @@ A 60 s tick (`Presence_Tick`) drives everything, keyed by channel id so picture 
 multistream each report separately. Per tick it reconciles the watched set against
 `Presence_WatchedChannels()` and drops the per-channel state of anything no longer playing.
 
-Two endpoints are involved:
+Three endpoints are involved:
 
 - `gql.twitch.tv/gql` for `ChannelPage_SetSessionStatus` (presence), `ChannelPointsContext` and
   `ClaimCommunityPoints` (balance plus bonus chests, every 120 s), `DropChannelCampaignsProgress`
   with `Inventory` and `DropsPage_ClaimDropRewards` (drops, every 300 s), and
-  `updateUserViewedVideo` for VOD progress.
-- `spade.twitch.tv/track` for the `minute-watched` event, which is what actually credits watch
-  time and streaks.
+  `updateUserViewedVideo` for VOD progress. Every call carries `Device-ID`.
+- `spade.twitch.tv/track` for a `minute-watched` event. Drop progress follows it, but it never
+  reached the account's watch history.
+- The playlist beacon, `https://<x>.rufio.hls.live-video.net/v1/segment/<token>`, for one
+  `video-play` per play session and then one `minute-watched` per minute. This is where the web
+  player reports watch time; it sends no `minute-watched` to spade at all.
+
+### Watch history
+
+The account's watch history is the GDPR export's `site_history/minute_watched.csv`, and Twitch
+Recap counts exactly that: the 2026 Recap's top four categories are the export's, in its order. That Recap held
+almost none of this app's autumn 2026 watching, while drops and points kept working. A browser capture on 2026-12-08 showed why: the web player sends `video-play`
+(with `user_id`) and every `minute-watched` (without one) to the beacon, linked by
+`play_session_id` and `device_id`, and the same `device_id` rides as `Device-ID` on its logged-in
+GQL calls. The beacon URL itself is per stream, not per viewer: an anonymous and a logged-in
+playlist for the same broadcast return the same one.
+
+- The URL comes from the master playlist, which `PlayHLS` fetches in JS for every player, so
+  `Presence_PlaylistLoaded` reads it from both fetch paths, keyed by login. The app's
+  `/api/channel/hls/` playlists carry it as `C="<base64>"` in `#EXT-X-TWITCH-INFO`, the web's
+  `/api/v2/` ones as `#EXT-X-SESSION-DATA:DATA-ID="C"`; the parser takes both.
+- A channel with no beacon, one older than an hour, or one from another broadcast gets a direct,
+  proxy-free playlist fetch at most every five minutes; the result lands through the same hook.
+- A new broadcast in the beacon starts a new play session, so it sends `video-play` again, as does
+  leaving and re-entering a channel.
+- The body is `data=` plus base64 of a single JSON object, unencoded like the web player's.
+  `Presence_Base64` escapes `>`, `?`, `~` and non-ASCII so the base64 never contains `+` or `/`.
+- `Presence_DeviceId()` is stored in `localStorage` (`presence_device_id`), so one TV is one device
+  across launches, and the same id goes into spade, the beacon and the `Device-ID` header.
+
+Whether the account now gets the minutes can only be read from a fresh GDPR export, which lags the
+watching by about five weeks; nothing on the device or in GQL shows it.
 
 Things that are easy to break:
 
