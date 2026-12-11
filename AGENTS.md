@@ -496,6 +496,7 @@ fix/ltb-stale-network-clock     merged — LTB no longer counts clock drift from
 fix/audio-resample-48k          merged — 44.1 kHz streams no longer make the Shield switch the HDMI rate and drop all audio
 fix/presence-pip-vod            merged — presence in a vod and live pair; replay after feat/presence and feat/pip-vod
 feat/presence-watch-beacon      merged — live and vod watch time reported where the web player sends it, so it reaches the account's history
+fix/user-vod-feed-null-game     merged — the player feed's User VOD tab loads when a followed vod has no category
 feat/low-latency-core           merged — the controller, the cushion setting, the speed gate
  ├ exp/audio-pitch-follows-speed  NOT merged — evaluated alternative to time stretching, then reverted
  ├ feat/audio-signalsmith         merged — Signalsmith Stretch vendored, JNI bridge, renderer wiring
